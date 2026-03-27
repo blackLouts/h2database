@@ -294,4 +294,8 @@ public class ConditionAndOr extends Condition {
         return getLeft ? this.left : right;
     }
 
+    public int getAndOrType() {
+        return andOrType;
+    }
+
 }

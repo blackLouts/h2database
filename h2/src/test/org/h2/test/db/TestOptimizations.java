@@ -17,6 +17,7 @@ import java.util.Random;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import org.h2.api.ErrorCode;
+import org.h2.api.Trigger;
 import org.h2.test.TestBase;
 import org.h2.tools.SimpleResultSet;
 import org.h2.util.StringUtils;
@@ -83,6 +84,15 @@ public class TestOptimizations extends TestBase {
         testOrderedIndexes();
         testIndexUseDespiteNullsFirst();
         testConvertOrToIn();
+        testConvertOrToUnion();
+        testConvertOrToUnionCountAndBranch();
+        testConvertOrToUnionGroupHavingOrder();
+        testConvertOrToUnionOrderByHiddenColumn();
+        testConvertOrToUnionDuplicatePhysicalRows();
+        testConvertOrToUnionParameters();
+        testConvertOrToUnionNullSemantics();
+        testConvertOrToUnionRequiresLowerCost();
+        testConvertOrToUnionTriggerOnce();
         deleteDb("optimizations");
     }
 
@@ -1141,6 +1151,301 @@ public class TestOptimizations extends TestBase {
         assertEquals(5, rs.getInt(1));
 
         conn.close();
+    }
+
+    private void testConvertOrToUnion() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+
+        stat.execute("create table test(a int, b int, payload varchar(10))");
+        stat.execute("create index idx_test_a on test(a)");
+        stat.execute("create index idx_test_b on test(b)");
+        stat.execute("insert into test values" +
+                "(1, 0, 'a'), (0, 2, 'b'), (1, 2, 'c'), (9, 9, 'd')");
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT * FROM test WHERE a = 1 OR b = 2");
+        rs.next();
+        String plan = rs.getString(1);
+        assertContains(plan, "UNION");
+        assertContains(plan, "IDX_TEST_A");
+        assertContains(plan, "IDX_TEST_B");
+        assertFalse(plan.contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT COUNT(*) FROM test WHERE a = 1 OR b = 2");
+        rs.next();
+        assertEquals(3, rs.getInt(1));
+
+        rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT * FROM " +
+                "(SELECT * FROM test WHERE a = 1 OR b = 2) t " +
+                "JOIN test x ON x.a = t.a");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertFalse(rs.getString(1).contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT COUNT(*) FROM " +
+                "(SELECT * FROM test WHERE a = 1 OR b = 2) t " +
+                "JOIN test x ON x.a = t.a");
+        rs.next();
+        assertEquals(5, rs.getInt(1));
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionCountAndBranch() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionIndexedTable(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT COUNT(1) FROM test " +
+                "WHERE (a = 1 AND b = 2) OR c = 3");
+        rs.next();
+        String plan = rs.getString(1);
+        assertContains(plan, "UNION");
+        assertContains(plan, "IDX_TEST_AB");
+        assertContains(plan, "IDX_TEST_C");
+        assertFalse(plan.contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT COUNT(1) FROM test WHERE (a = 1 AND b = 2) OR c = 3");
+        rs.next();
+        assertEquals(4, rs.getInt(1));
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionGroupHavingOrder() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionIndexedTable(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT a, COUNT(*) FROM test " +
+                "WHERE (a = 1 AND b = 2) OR c = 3 " +
+                "GROUP BY a HAVING COUNT(*) >= 1 ORDER BY a");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertFalse(rs.getString(1).contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT a, COUNT(*) FROM test " +
+                "WHERE (a = 1 AND b = 2) OR c = 3 " +
+                "GROUP BY a HAVING COUNT(*) >= 1 ORDER BY a");
+        rs.next();
+        assertEquals(0, rs.getInt(1));
+        assertEquals(1, rs.getInt(2));
+        rs.next();
+        assertEquals(1, rs.getInt(1));
+        assertEquals(3, rs.getInt(2));
+        assertFalse(rs.next());
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionOrderByHiddenColumn() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionIndexedTable(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT a FROM test " +
+                "WHERE (a = 1 AND b = 2) OR c = 3 ORDER BY b, a");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertFalse(rs.getString(1).contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT a FROM test " +
+                "WHERE (a = 1 AND b = 2) OR c = 3 ORDER BY b, a");
+        assertEquals(1, rs.getMetaData().getColumnCount());
+        rs.next();
+        assertEquals(0, rs.getInt(1));
+        rs.next();
+        assertEquals(1, rs.getInt(1));
+        rs.next();
+        assertEquals(1, rs.getInt(1));
+        rs.next();
+        assertEquals(1, rs.getInt(1));
+        assertFalse(rs.next());
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionDuplicatePhysicalRows() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionIndexedTable(stat);
+
+        ResultSet rs = stat.executeQuery("SELECT COUNT(*) FROM test " +
+                "WHERE (a = 1 AND b = 2) OR c = 3");
+        rs.next();
+        assertEquals(4, rs.getInt(1));
+
+        rs = stat.executeQuery("SELECT payload FROM test " +
+                "WHERE (a = 1 AND b = 2) OR c = 3 ORDER BY b, payload");
+        rs.next();
+        assertEquals("c", rs.getString(1));
+        rs.next();
+        assertEquals("ab", rs.getString(1));
+        rs.next();
+        assertEquals("dup", rs.getString(1));
+        rs.next();
+        assertEquals("dup", rs.getString(1));
+        assertFalse(rs.next());
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionParameters() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionIndexedTable(stat);
+
+        PreparedStatement explain = conn.prepareStatement("EXPLAIN PLAN FOR SELECT COUNT(1) FROM test " +
+                "WHERE (a = ? AND b = ?) OR c = ?");
+        explain.setInt(1, 1);
+        explain.setInt(2, 2);
+        explain.setInt(3, 3);
+        ResultSet rs = explain.executeQuery();
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertFalse(rs.getString(1).contains("_ROWID_"));
+
+        PreparedStatement prep = conn.prepareStatement("SELECT COUNT(1) FROM test " +
+                "WHERE (a = ? AND b = ?) OR c = ?");
+        prep.setInt(1, 1);
+        prep.setInt(2, 2);
+        prep.setInt(3, 3);
+        rs = prep.executeQuery();
+        rs.next();
+        assertEquals(4, rs.getInt(1));
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionRequiresLowerCost() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+
+        stat.execute("create table test(a int, b int, c int)");
+        stat.execute("insert into test " +
+                "select mod(x, 10), mod(x, 5), mod(x, 7) from system_range(1, 2000)");
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT COUNT(*) FROM test " +
+                "WHERE (a = 1 AND b = 1) OR c = 1");
+        rs.next();
+        if (rs.getString(1).contains("UNION")) {
+            fail("rewrite should not be enabled when rewritten cost is not lower: " + rs.getString(1));
+        }
+
+        rs = stat.executeQuery("SELECT COUNT(*) FROM test WHERE (a = 1 AND b = 1) OR c = 1");
+        rs.next();
+        assertTrue(rs.getInt(1) > 0);
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionNullSemantics() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+
+        stat.execute("create table test(a int, c int, payload varchar(10))");
+        stat.execute("create index idx_test_a on test(a)");
+        stat.execute("create index idx_test_c on test(c)");
+        stat.execute("insert into test values" +
+                "(1, 0, 'a'), " +
+                "(null, 3, 'null-c'), " +
+                "(null, 4, 'miss'), " +
+                "(2, 3, 'c')");
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT payload FROM test " +
+                "WHERE a = 1 OR c = 3 ORDER BY payload");
+        rs.next();
+        String plan = rs.getString(1);
+        assertContains(plan, "UNION");
+        assertFalse(plan.contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT payload FROM test WHERE a = 1 OR c = 3 ORDER BY payload");
+        rs.next();
+        assertEquals("a", rs.getString(1));
+        rs.next();
+        assertEquals("c", rs.getString(1));
+        rs.next();
+        assertEquals("null-c", rs.getString(1));
+        assertFalse(rs.next());
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionTriggerOnce() throws SQLException {
+        deleteDb("optimizations");
+        CountingSelectTrigger.reset();
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+
+        stat.execute("create table test(a int, b int)");
+        stat.execute("create index idx_test_a on test(a)");
+        stat.execute("create index idx_test_b on test(b)");
+        stat.execute("insert into test values(1, 0), (0, 2), (1, 2), (9, 9)");
+        stat.execute("create trigger test_select before select on test call \"" +
+                CountingSelectTrigger.class.getName() + "\"");
+
+        ResultSet rs = stat.executeQuery(
+                "EXPLAIN PLAN FOR SELECT * FROM test WHERE a = 1 OR b = 2");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertFalse(rs.getString(1).contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT COUNT(*) FROM test WHERE a = 1 OR b = 2");
+        rs.next();
+        assertEquals(3, rs.getInt(1));
+        assertEquals(1, CountingSelectTrigger.fireCount);
+
+        conn.close();
+    }
+
+    private void createOrToUnionIndexedTable(Statement stat) throws SQLException {
+        stat.execute("create table test(a int, b int, c int, payload varchar(10))");
+        stat.execute("create index idx_test_ab on test(a, b)");
+        stat.execute("create index idx_test_c on test(c)");
+        stat.execute("insert into test values" +
+                "(1, 2, 0, 'ab'), " +
+                "(1, 2, 3, 'dup'), " +
+                "(1, 2, 3, 'dup'), " +
+                "(0, 0, 3, 'c'), " +
+                "(9, 9, 9, 'other')");
+    }
+
+    public static class CountingSelectTrigger implements Trigger {
+
+        static int fireCount;
+
+        static void reset() {
+            fireCount = 0;
+        }
+
+        @Override
+        public void init(Connection conn, String schemaName, String triggerName,
+                String tableName, boolean before, int type) {
+            fireCount = 0;
+        }
+
+        @Override
+        public void fire(Connection conn, Object[] oldRow, Object[] newRow) {
+            fireCount++;
+        }
+
+        @Override
+        public void close() {
+            // ignore
+        }
+
+        @Override
+        public void remove() {
+            // ignore
+        }
     }
 
     private void testUseCoveringIndex() throws SQLException {

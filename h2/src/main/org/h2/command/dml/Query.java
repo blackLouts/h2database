@@ -119,6 +119,10 @@ public abstract class Query extends Prepared {
         }
     }
 
+    final ResultInterface queryWithoutCacheDirect(int limit, ResultTarget target) {
+        return queryWithoutCacheLazyCheck(limit, target);
+    }
+
     /**
      * Initialize the query.
      */

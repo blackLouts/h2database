@@ -237,8 +237,8 @@ public class SelectUnion extends Query {
         default:
             DbException.throwInternalError("type=" + unionType);
         }
-        ResultInterface l = left.query(0);
-        ResultInterface r = right.query(0);
+        ResultInterface l = queryBranch(left);
+        ResultInterface r = queryBranch(right);
         l.reset();
         r.reset();
         switch (unionType) {
@@ -499,6 +499,10 @@ public class SelectUnion extends Query {
         return left.allowGlobalConditions() && right.allowGlobalConditions();
     }
 
+    private ResultInterface queryBranch(Query query) {
+        return Select.isOrToUnionExecution() ? query.queryWithoutCacheDirect(0, null) : query.query(0);
+    }
+
     /**
      * Lazy execution for this union.
      */
@@ -527,7 +531,7 @@ public class SelectUnion extends Query {
             }
             if (!leftDone) {
                 if (l == null) {
-                    l = left.query(0);
+                    l = queryBranch(left);
                     l.reset();
                 }
                 if (l.next()) {
@@ -536,7 +540,7 @@ public class SelectUnion extends Query {
                 leftDone = true;
             }
             if (r == null) {
-                r = right.query(0);
+                r = queryBranch(right);
                 r.reset();
             }
             if (r.next()) {

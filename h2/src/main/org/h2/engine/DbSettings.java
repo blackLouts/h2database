@@ -226,6 +226,13 @@ public class DbSettings extends SettingsBase {
     public final boolean optimizeOr = get("OPTIMIZE_OR", true);
 
     /**
+     * Database setting <code>OPTIMIZE_OR_TO_UNION</code> (default: false).<br />
+     * Convert simple single-table OR conditions to UNION when the estimated
+     * cost is lower.
+     */
+    public final boolean optimizeOrToUnion = get("OPTIMIZE_OR_TO_UNION", false);
+
+    /**
      * Database setting <code>OPTIMIZE_TWO_EQUALS</code> (default: true).<br />
      * Optimize expressions of the form A=B AND B=1. In this case, AND A=1 is
      * added so an index on A can be used.
