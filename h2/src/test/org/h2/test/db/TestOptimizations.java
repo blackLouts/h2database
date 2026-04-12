@@ -18,6 +18,7 @@ import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import org.h2.api.ErrorCode;
 import org.h2.api.Trigger;
+import org.h2.command.dml.Select;
 import org.h2.test.TestBase;
 import org.h2.tools.SimpleResultSet;
 import org.h2.util.StringUtils;
@@ -85,14 +86,42 @@ public class TestOptimizations extends TestBase {
         testIndexUseDespiteNullsFirst();
         testConvertOrToIn();
         testConvertOrToUnion();
+        testConvertOrToUnionThreeWayOr();
         testConvertOrToUnionCountAndBranch();
         testConvertOrToUnionGroupHavingOrder();
         testConvertOrToUnionOrderByHiddenColumn();
         testConvertOrToUnionDuplicatePhysicalRows();
         testConvertOrToUnionParameters();
         testConvertOrToUnionNullSemantics();
+        testConvertOrToUnionMultipleOrGroups();
+        testConvertOrToUnionMultipleOrGroupsParameters();
+        testConvertOrToUnionMultipleOrGroupsDuplicatePhysicalRows();
+        testConvertOrToUnionMultipleOrGroupsNullSemantics();
+        testConvertOrToUnionNestedResidualOr();
+        testConvertOrToUnionMultipleOrGroupsExplosionGuard();
+        testConvertOrToUnionMultipleOrGroupsRequiresLowerCost();
+        testConvertOrToUnionMultipleOrGroupsTriggerOnce();
         testConvertOrToUnionRequiresLowerCost();
         testConvertOrToUnionTriggerOnce();
+        testConvertOrToUnionInnerJoin();
+        testConvertOrToUnionLeftJoin();
+        testConvertOrToUnionRightJoin();
+        testConvertOrToUnionJoinOrderByHiddenColumn();
+        testConvertOrToUnionJoinDistinct();
+        testConvertOrToUnionJoinCountAndBranch();
+        testConvertOrToUnionJoinGroupHavingOrder();
+        testConvertOrToUnionJoinParameters();
+        testConvertOrToUnionJoinNullSemantics();
+        testConvertOrToUnionJoinMultipleOrGroups();
+        testConvertOrToUnionJoinMultipleOrGroupsCount();
+        testConvertOrToUnionJoinMultipleOrGroupsGroupHavingOrder();
+        testConvertOrToUnionJoinMultipleOrGroupsParameters();
+        testConvertOrToUnionProbeCacheReuse();
+        testConvertOrToUnionBranchOrdering();
+        testConvertOrToUnionCarrierBranchCountGuard();
+        testConvertOrToUnionJoinCarrierBranchCountGuard();
+        testConvertOrToUnionJoinRequiresLowerCost();
+        testConvertOrToUnionJoinTriggerOnce();
         deleteDb("optimizations");
     }
 
@@ -1416,6 +1445,721 @@ public class TestOptimizations extends TestBase {
                 "(1, 2, 3, 'dup'), " +
                 "(0, 0, 3, 'c'), " +
                 "(9, 9, 9, 'other')");
+    }
+
+    private void createOrToUnionMultiOrIndexedTable(Statement stat) throws SQLException {
+        stat.execute("create table test(a int, b int, c int, d int, payload varchar(20))");
+        stat.execute("create index idx_test_multi_a on test(a)");
+        stat.execute("create index idx_test_multi_b on test(b)");
+        stat.execute("create index idx_test_multi_c on test(c)");
+        stat.execute("create index idx_test_multi_d on test(d)");
+        stat.execute("insert into test values" +
+                "(1, 0, 3, 0, 'ac'), " +
+                "(0, 1, 3, 0, 'bc'), " +
+                "(1, 1, 0, 4, 'abd'), " +
+                "(0, 0, 3, 4, 'cd'), " +
+                "(1, 1, 3, 4, 'dup'), " +
+                "(1, 1, 3, 4, 'dup'), " +
+                "(0, 0, 0, 0, 'miss'), " +
+                "(null, 1, 3, 0, 'null-a'), " +
+                "(null, 1, null, 4, 'null-c')");
+        stat.execute("insert into test select 9, 9, 9, 9, 'f' || x from system_range(1, 1000)");
+        stat.execute("analyze");
+    }
+
+    private void testConvertOrToUnionInnerJoin() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionJoinTables(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT p.id, c.id FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (c.kind = 7 AND c.extra = 2) OR c.kind = 8 " +
+                "ORDER BY p.id, c.id");
+        rs.next();
+        String plan = rs.getString(1);
+        assertContains(plan, "UNION");
+        assertFalse(plan.contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT p.id, c.id FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (c.kind = 7 AND c.extra = 2) OR c.kind = 8 " +
+                "ORDER BY p.id, c.id");
+        assertJoinRows(rs, new Integer[][] {{1, 11}, {2, 12}, {2, 13}, {4, 18}});
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionMultipleOrGroups() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionMultiOrIndexedTable(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT COUNT(*) FROM test " +
+                "WHERE (a = 1 OR b = 1) AND (c = 3 OR d = 4)");
+        rs.next();
+        String plan = rs.getString(1);
+        assertContains(plan, "UNION");
+        assertFalse(plan.contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT COUNT(*) FROM test WHERE (a = 1 OR b = 1) AND (c = 3 OR d = 4)");
+        rs.next();
+        assertEquals(7, rs.getInt(1));
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionMultipleOrGroupsParameters() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionMultiOrIndexedTable(stat);
+
+        PreparedStatement explain = conn.prepareStatement("EXPLAIN PLAN FOR SELECT COUNT(*) FROM test " +
+                "WHERE (a = ? OR b = ?) AND (c = ? OR d = ?)");
+        explain.setInt(1, 1);
+        explain.setInt(2, 1);
+        explain.setInt(3, 3);
+        explain.setInt(4, 4);
+        ResultSet rs = explain.executeQuery();
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertFalse(rs.getString(1).contains("_ROWID_"));
+
+        PreparedStatement prep = conn.prepareStatement("SELECT COUNT(*) FROM test " +
+                "WHERE (a = ? OR b = ?) AND (c = ? OR d = ?)");
+        prep.setInt(1, 1);
+        prep.setInt(2, 1);
+        prep.setInt(3, 3);
+        prep.setInt(4, 4);
+        rs = prep.executeQuery();
+        rs.next();
+        assertEquals(7, rs.getInt(1));
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionMultipleOrGroupsDuplicatePhysicalRows() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionMultiOrIndexedTable(stat);
+
+        ResultSet rs = stat.executeQuery("SELECT payload FROM test " +
+                "WHERE (a = 1 OR b = 1) AND (c = 3 OR d = 4) ORDER BY payload");
+        rs.next();
+        assertEquals("abd", rs.getString(1));
+        rs.next();
+        assertEquals("ac", rs.getString(1));
+        rs.next();
+        assertEquals("bc", rs.getString(1));
+        rs.next();
+        assertEquals("dup", rs.getString(1));
+        rs.next();
+        assertEquals("dup", rs.getString(1));
+        rs.next();
+        assertEquals("null-a", rs.getString(1));
+        rs.next();
+        assertEquals("null-c", rs.getString(1));
+        assertFalse(rs.next());
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionMultipleOrGroupsNullSemantics() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionMultiOrIndexedTable(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT payload FROM test " +
+                "WHERE (a = 1 OR b = 1) AND (c = 3 OR d = 4) ORDER BY payload");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+
+        rs = stat.executeQuery("SELECT payload FROM test " +
+                "WHERE (a = 1 OR b = 1) AND (c = 3 OR d = 4) ORDER BY payload");
+        ArrayList<String> payloads = new ArrayList<>();
+        while (rs.next()) {
+            payloads.add(rs.getString(1));
+        }
+        assertTrue(payloads.contains("null-a"));
+        assertTrue(payloads.contains("null-c"));
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionNestedResidualOr() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionMultiOrIndexedTable(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT COUNT(*) FROM test " +
+                "WHERE a = 1 OR (b = 1 AND (c = 3 OR d = 4))");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertFalse(rs.getString(1).contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT COUNT(*) FROM test WHERE a = 1 OR (b = 1 AND (c = 3 OR d = 4))");
+        rs.next();
+        assertEquals(7, rs.getInt(1));
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionMultipleOrGroupsExplosionGuard() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionMultiOrIndexedTable(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT COUNT(*) FROM test WHERE " +
+                "(a = 1 OR a = 2 OR a = 3 OR a = 4) " +
+                "AND (b = 1 OR b = 2 OR b = 3 OR b = 4) " +
+                "AND (c = 1 OR c = 2 OR c = 3 OR c = 4)");
+        rs.next();
+        if (rs.getString(1).contains("UNION")) {
+            fail("rewrite should not be enabled when expanded branch count exceeds the cap: " + rs.getString(1));
+        }
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionMultipleOrGroupsRequiresLowerCost() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+
+        stat.execute("create table test(a int, b int, c int, d int)");
+        stat.execute("insert into test " +
+                "select mod(x, 10), mod(x, 9), mod(x, 8), mod(x, 7) from system_range(1, 2000)");
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT COUNT(*) FROM test " +
+                "WHERE (a = 1 OR b = 1) AND (c = 1 OR d = 1)");
+        rs.next();
+        if (rs.getString(1).contains("UNION")) {
+            fail("rewrite should not be enabled when multi-or rewritten cost is not lower: " + rs.getString(1));
+        }
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionMultipleOrGroupsTriggerOnce() throws SQLException {
+        deleteDb("optimizations");
+        CountingSelectTrigger.reset();
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionMultiOrIndexedTable(stat);
+        stat.execute("create trigger test_select before select on test call \"" +
+                CountingSelectTrigger.class.getName() + "\"");
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT COUNT(*) FROM test " +
+                "WHERE (a = 1 OR b = 1) AND (c = 3 OR d = 4)");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+
+        rs = stat.executeQuery("SELECT COUNT(*) FROM test WHERE (a = 1 OR b = 1) AND (c = 3 OR d = 4)");
+        rs.next();
+        assertEquals(7, rs.getInt(1));
+        assertEquals(1, CountingSelectTrigger.fireCount);
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionThreeWayOr() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionMultiOrIndexedTable(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT COUNT(*) FROM test " +
+                "WHERE a = 1 OR b = 1 OR c = 3");
+        rs.next();
+        String plan = rs.getString(1);
+        assertContains(plan, "UNION");
+        assertFalse(plan.contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT COUNT(*) FROM test WHERE a = 1 OR b = 1 OR c = 3");
+        rs.next();
+        assertEquals(8, rs.getInt(1));
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionLeftJoin() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionJoinTables(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT p.id, c.id FROM parent p " +
+                "LEFT JOIN child c ON c.parent_id = p.id " +
+                "WHERE c.kind = 8 OR p.grp = 2 " +
+                "ORDER BY p.id, c.id");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertFalse(rs.getString(1).contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT p.id, c.id FROM parent p " +
+                "LEFT JOIN child c ON c.parent_id = p.id " +
+                "WHERE c.kind = 8 OR p.grp = 2 " +
+                "ORDER BY p.id, c.id");
+        assertJoinRows(rs, new Integer[][] {{1, 11}, {3, 14}, {3, 17}, {4, 16}, {4, 18}, {6, null}});
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionRightJoin() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionJoinTables(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT p.id, c.id FROM parent p " +
+                "RIGHT JOIN child c ON c.parent_id = p.id " +
+                "WHERE p.grp = 2 OR c.kind = 8 " +
+                "ORDER BY c.id");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertFalse(rs.getString(1).contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT p.id, c.id FROM parent p " +
+                "RIGHT JOIN child c ON c.parent_id = p.id " +
+                "WHERE p.grp = 2 OR c.kind = 8 " +
+                "ORDER BY c.id");
+        assertJoinRows(rs, new Integer[][] {{1, 11}, {3, 14}, {4, 16}, {3, 17}, {4, 18}});
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionJoinOrderByHiddenColumn() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionJoinTables(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT p.id FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (c.kind = 7 AND c.extra = 2) OR c.kind = 8 " +
+                "ORDER BY c.extra, p.id");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+
+        rs = stat.executeQuery("SELECT p.id FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (c.kind = 7 AND c.extra = 2) OR c.kind = 8 " +
+                "ORDER BY c.extra, p.id");
+        assertEquals(1, rs.getMetaData().getColumnCount());
+        assertIntRows(rs, new int[] {1, 2, 2, 4});
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionJoinDistinct() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionJoinTables(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT DISTINCT p.grp FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (c.kind = 7 AND c.extra = 2) OR c.kind = 8 " +
+                "ORDER BY p.grp");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+
+        rs = stat.executeQuery("SELECT DISTINCT p.grp FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (c.kind = 7 AND c.extra = 2) OR c.kind = 8 " +
+                "ORDER BY p.grp");
+        assertIntRows(rs, new int[] {1, 2});
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionJoinCountAndBranch() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionJoinTables(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT COUNT(1) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (c.kind = 7 AND c.extra = 2) OR c.kind = 8");
+        rs.next();
+        String plan = rs.getString(1);
+        assertContains(plan, "UNION");
+        assertFalse(plan.contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT COUNT(1) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (c.kind = 7 AND c.extra = 2) OR c.kind = 8");
+        rs.next();
+        assertEquals(4, rs.getInt(1));
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionJoinGroupHavingOrder() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionJoinTables(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT p.grp, COUNT(*) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (c.kind = 7 AND c.extra = 2) OR c.kind = 8 " +
+                "GROUP BY p.grp HAVING COUNT(*) >= 1 ORDER BY p.grp");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertFalse(rs.getString(1).contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT p.grp, COUNT(*) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (c.kind = 7 AND c.extra = 2) OR c.kind = 8 " +
+                "GROUP BY p.grp HAVING COUNT(*) >= 1 ORDER BY p.grp");
+        rs.next();
+        assertEquals(1, rs.getInt(1));
+        assertEquals(3, rs.getInt(2));
+        rs.next();
+        assertEquals(2, rs.getInt(1));
+        assertEquals(1, rs.getInt(2));
+        assertFalse(rs.next());
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionJoinParameters() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionJoinTables(stat);
+
+        PreparedStatement explain = conn.prepareStatement("EXPLAIN PLAN FOR SELECT COUNT(1) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (c.kind = ? AND c.extra = ?) OR c.kind = ?");
+        explain.setInt(1, 7);
+        explain.setInt(2, 2);
+        explain.setInt(3, 8);
+        ResultSet rs = explain.executeQuery();
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertFalse(rs.getString(1).contains("_ROWID_"));
+
+        PreparedStatement prep = conn.prepareStatement("SELECT COUNT(1) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (c.kind = ? AND c.extra = ?) OR c.kind = ?");
+        prep.setInt(1, 7);
+        prep.setInt(2, 2);
+        prep.setInt(3, 8);
+        rs = prep.executeQuery();
+        rs.next();
+        assertEquals(4, rs.getInt(1));
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionJoinNullSemantics() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionJoinTables(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT p.id, c.id FROM parent p " +
+                "LEFT JOIN child c ON c.parent_id = p.id " +
+                "WHERE c.kind = 8 OR p.flag = 1 " +
+                "ORDER BY p.id, c.id");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertFalse(rs.getString(1).contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT p.id, c.id FROM parent p " +
+                "LEFT JOIN child c ON c.parent_id = p.id " +
+                "WHERE c.kind = 8 OR p.flag = 1 " +
+                "ORDER BY p.id, c.id");
+        assertJoinRows(rs, new Integer[][] {{1, 11}, {2, 12}, {2, 13}, {3, 14}, {3, 17}, {4, 18}});
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionJoinMultipleOrGroups() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionJoinTables(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT p.id, c.id FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (p.grp = 2 OR c.kind = 8) AND (p.flag = 1 OR c.extra = 6) " +
+                "ORDER BY p.id, c.id");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertFalse(rs.getString(1).contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT p.id, c.id FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (p.grp = 2 OR c.kind = 8) AND (p.flag = 1 OR c.extra = 6) " +
+                "ORDER BY p.id, c.id");
+        assertJoinRows(rs, new Integer[][] {{3, 14}, {3, 17}, {4, 18}});
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionJoinMultipleOrGroupsCount() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionJoinTables(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT COUNT(1) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (p.grp = 2 OR c.kind = 8) AND (p.flag = 1 OR c.extra = 6)");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertFalse(rs.getString(1).contains("_ROWID_"));
+
+        rs = stat.executeQuery("SELECT COUNT(1) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (p.grp = 2 OR c.kind = 8) AND (p.flag = 1 OR c.extra = 6)");
+        rs.next();
+        assertEquals(3, rs.getInt(1));
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionJoinMultipleOrGroupsGroupHavingOrder() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionJoinTables(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT p.grp, COUNT(*) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (p.grp = 2 OR c.kind = 8) AND (p.flag = 1 OR c.extra = 6) " +
+                "GROUP BY p.grp HAVING COUNT(*) >= 1 ORDER BY p.grp");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+
+        rs = stat.executeQuery("SELECT p.grp, COUNT(*) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (p.grp = 2 OR c.kind = 8) AND (p.flag = 1 OR c.extra = 6) " +
+                "GROUP BY p.grp HAVING COUNT(*) >= 1 ORDER BY p.grp");
+        rs.next();
+        assertEquals(2, rs.getInt(1));
+        assertEquals(3, rs.getInt(2));
+        assertFalse(rs.next());
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionJoinMultipleOrGroupsParameters() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionJoinTables(stat);
+
+        PreparedStatement explain = conn.prepareStatement("EXPLAIN PLAN FOR SELECT COUNT(1) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (p.grp = ? OR c.kind = ?) AND (p.flag = ? OR c.extra = ?)");
+        explain.setInt(1, 2);
+        explain.setInt(2, 8);
+        explain.setInt(3, 1);
+        explain.setInt(4, 6);
+        ResultSet rs = explain.executeQuery();
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertFalse(rs.getString(1).contains("_ROWID_"));
+
+        PreparedStatement prep = conn.prepareStatement("SELECT COUNT(1) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (p.grp = ? OR c.kind = ?) AND (p.flag = ? OR c.extra = ?)");
+        prep.setInt(1, 2);
+        prep.setInt(2, 8);
+        prep.setInt(3, 1);
+        prep.setInt(4, 6);
+        rs = prep.executeQuery();
+        rs.next();
+        assertEquals(3, rs.getInt(1));
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionProbeCacheReuse() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionMultiOrIndexedTable(stat);
+
+        Select.resetOrToUnionDebugStatsForTest();
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT COUNT(*) FROM test " +
+                "WHERE a = 1 OR b = 1 OR c = 3");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        assertEquals(0, Select.getLastOrToUnionDuplicatePrepareCountForTest());
+        assertTrue(Select.getLastOrToUnionProbeCacheHitsForTest() > 0);
+        assertTrue(Select.getLastOrToUnionPreparedProbeCountForTest() <= 7);
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionBranchOrdering() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionIndexedTable(stat);
+
+        Select.resetOrToUnionDebugStatsForTest();
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT COUNT(*) FROM test " +
+                "WHERE (a = 9 AND b = 9) OR c = 3 OR (a = 1 AND b = 2)");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+        String[] orderedBranches = Select.getLastOrToUnionOrderedBranchesForTest();
+        assertEquals(3, orderedBranches.length);
+        assertContains(orderedBranches[orderedBranches.length - 1], "C = 3");
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionCarrierBranchCountGuard() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionMultiOrIndexedTable(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT a, COUNT(*) FROM test " +
+                "WHERE (a = 1 OR b = 1) AND (c = 3 OR d = 4) AND (a = 0 OR d = 0) " +
+                "GROUP BY a HAVING COUNT(*) >= 1 ORDER BY a");
+        rs.next();
+        if (rs.getString(1).contains("UNION")) {
+            fail("carrier rewrite should stay disabled when complex branch count is high without LIMIT: "
+                    + rs.getString(1));
+        }
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionJoinCarrierBranchCountGuard() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionJoinTables(stat);
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT p.grp, COUNT(*) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (p.grp = 2 OR c.kind = 8) AND (p.flag = 1 OR c.extra = 6) " +
+                "AND (p.id = 1 OR c.parent_id = 2) " +
+                "GROUP BY p.grp HAVING COUNT(*) >= 1 ORDER BY p.grp");
+        rs.next();
+        if (rs.getString(1).contains("UNION")) {
+            fail("join carrier rewrite should stay disabled when complex branch count is high without LIMIT: "
+                    + rs.getString(1));
+        }
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionJoinRequiresLowerCost() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+
+        stat.execute("create table parent(id int, grp int)");
+        stat.execute("create table child(id int, parent_id int, kind int)");
+        stat.execute("insert into parent select x, mod(x, 10) from system_range(1, 200)");
+        stat.execute("insert into child select x, x, mod(x, 7) from system_range(1, 200)");
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT COUNT(*) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (p.grp = 1 AND c.kind = 2) OR c.kind = 1");
+        rs.next();
+        if (rs.getString(1).contains("UNION")) {
+            fail("join rewrite should not be enabled when rewritten cost is not lower: " + rs.getString(1));
+        }
+
+        conn.close();
+    }
+
+    private void testConvertOrToUnionJoinTriggerOnce() throws SQLException {
+        deleteDb("optimizations");
+        CountingSelectTrigger.reset();
+        Connection conn = getConnection("optimizations;OPTIMIZE_OR_TO_UNION=TRUE");
+        Statement stat = conn.createStatement();
+        createOrToUnionJoinTables(stat);
+        stat.execute("create trigger parent_select before select on parent call \"" +
+                CountingSelectTrigger.class.getName() + "\"");
+
+        ResultSet rs = stat.executeQuery("EXPLAIN PLAN FOR SELECT COUNT(*) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (c.kind = 7 AND c.extra = 2) OR c.kind = 8");
+        rs.next();
+        assertContains(rs.getString(1), "UNION");
+
+        rs = stat.executeQuery("SELECT COUNT(*) FROM parent p " +
+                "JOIN child c ON c.parent_id = p.id " +
+                "WHERE (c.kind = 7 AND c.extra = 2) OR c.kind = 8");
+        rs.next();
+        assertEquals(4, rs.getInt(1));
+        assertEquals(1, CountingSelectTrigger.fireCount);
+
+        conn.close();
+    }
+
+    private void createOrToUnionJoinTables(Statement stat) throws SQLException {
+        stat.execute("create table parent(id int primary key, grp int, flag int, payload varchar(10))");
+        stat.execute("create table child(id int primary key, parent_id int, kind int, extra int, payload varchar(10))");
+        stat.execute("create index idx_parent_grp on parent(grp)");
+        stat.execute("create index idx_parent_flag on parent(flag)");
+        stat.execute("create index idx_child_parent on child(parent_id)");
+        stat.execute("create index idx_child_kind on child(kind)");
+        stat.execute("create index idx_child_extra on child(extra)");
+        stat.execute("insert into parent values" +
+                "(1, 1, 0, 'p1'), " +
+                "(2, 1, 1, 'p2'), " +
+                "(3, 2, 1, 'p3'), " +
+                "(4, 2, null, 'p4'), " +
+                "(5, 3, 0, 'p5'), " +
+                "(6, 2, 0, 'p6')");
+        stat.execute("insert into child values" +
+                "(10, 1, 7, 0, 'k7a'), " +
+                "(11, 1, 8, 2, 'k8a'), " +
+                "(12, 2, 7, 2, 'dup'), " +
+                "(13, 2, 7, 2, 'dup'), " +
+                "(14, 3, 9, 1, 'k9a'), " +
+                "(15, 99, 9, 5, 'orph'), " +
+                "(16, 4, 0, 4, 'p4a'), " +
+                "(17, 3, 7, 0, 'k7b'), " +
+                "(18, 4, 8, 6, 'k8b')");
+        stat.execute("insert into parent select x + 100, 9, 0, 'f' || x from system_range(1, 1000)");
+        stat.execute("insert into child select x + 1000, x + 100, 0, 0, 'f' || x from system_range(1, 1000)");
+        stat.execute("analyze");
+    }
+
+    private void assertJoinRows(ResultSet rs, Integer[][] expected) throws SQLException {
+        for (Integer[] row : expected) {
+            assertTrue(rs.next());
+            if (row[0] == null) {
+                assertNull(rs.getObject(1));
+            } else {
+                assertEquals(row[0].intValue(), rs.getInt(1));
+            }
+            if (row[1] == null) {
+                assertNull(rs.getObject(2));
+            } else {
+                assertEquals(row[1].intValue(), rs.getInt(2));
+            }
+        }
+        assertFalse(rs.next());
+    }
+
+    private void assertIntRows(ResultSet rs, int[] expected) throws SQLException {
+        for (int value : expected) {
+            assertTrue(rs.next());
+            assertEquals(value, rs.getInt(1));
+        }
+        assertFalse(rs.next());
     }
 
     public static class CountingSelectTrigger implements Trigger {

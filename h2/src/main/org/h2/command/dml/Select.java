@@ -28,8 +28,11 @@ import org.h2.value.ValueNull;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 
 /**
  * This class represents a simple SELECT statement.
@@ -48,6 +51,18 @@ public class Select extends Query {
 
     private static final ThreadLocal<Boolean> OR_TO_UNION_REWRITE_DISABLED = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> OR_TO_UNION_EXECUTION = new ThreadLocal<>();
+    private static final ThreadLocal<RewriteDebugStats> OR_TO_UNION_LAST_DEBUG_STATS = new ThreadLocal<>();
+    private static final int OR_TO_UNION_MAX_OR_GROUPS = 4;
+    private static final int OR_TO_UNION_MAX_EXPANDED_BRANCHES = 16;
+    private static final int OR_TO_UNION_MAX_JOIN_FILTERS = 4;
+    private static final int OR_TO_UNION_MAX_COMPLEX_BRANCHES_WITHOUT_LIMIT = 8;
+    private static final int OR_TO_UNION_MAX_CARRIER_BRANCHES_WITHOUT_LIMIT = 4;
+    private static final double OR_TO_UNION_MIN_FLAT_COST_IMPROVEMENT = 0.1d;
+    private static final double OR_TO_UNION_MIN_FLAT_COST_IMPROVEMENT_RATIO = 0.01d;
+    private static final double OR_TO_UNION_MIN_CARRIER_COST_IMPROVEMENT = 0.5d;
+    private static final double OR_TO_UNION_MIN_CARRIER_COST_IMPROVEMENT_RATIO = 0.05d;
+    private static final String OR_TO_UNION_OUTER_ALIAS = "__ORU";
+    private static final String OR_TO_UNION_COL_PREFIX = "__ORU_C";
 
     /**
      * The main (top) table filter.
@@ -1059,60 +1074,246 @@ public class Select extends Query {
         return planCost;
     }
 
+    private static final class CarrierProjection {
+
+        private final String expressionSql;
+        private final String alias;
+
+        private CarrierProjection(String expressionSql, String alias) {
+            this.expressionSql = expressionSql;
+            this.alias = alias;
+        }
+
+    }
+
+    private static final class AggregateRewritePlan {
+
+        private final ArrayList<CarrierProjection> projections = New.arrayList();
+        private final HashMap<String, String> projectionAliasesBySql = new HashMap<>();
+        private final HashMap<String, String> aggregateReplacements = new HashMap<>();
+        private final HashMap<String, String> groupReplacements = new HashMap<>();
+        private final ArrayList<String> groupByAliases = New.arrayList();
+        private boolean hasAggregates;
+
+    }
+
+    private static final class BooleanRewriteAnalysis {
+
+        private final String originalConditionSql;
+        private final ArrayList<String> expandedBranchConditions;
+
+        private BooleanRewriteAnalysis(String originalConditionSql, ArrayList<String> expandedBranchConditions) {
+            this.originalConditionSql = originalConditionSql;
+            this.expandedBranchConditions = expandedBranchConditions;
+        }
+
+    }
+
+    private static final class BranchExpansionState {
+
+        private int orGroupCount;
+
+    }
+
+    private enum RewriteMode {
+
+        FLAT,
+        CARRIER
+
+    }
+
+    private static final class QueryProbe {
+
+        private final Query query;
+        private final double cost;
+        private final boolean indexed;
+
+        private QueryProbe(Query query, double cost, boolean indexed) {
+            this.query = query;
+            this.cost = cost;
+            this.indexed = indexed;
+        }
+
+    }
+
+    private static final class BranchPlan {
+
+        private final String branchConditionSql;
+        private final double cost;
+        private final boolean indexed;
+
+        private BranchPlan(String branchConditionSql, double cost, boolean indexed) {
+            this.branchConditionSql = branchConditionSql;
+            this.cost = cost;
+            this.indexed = indexed;
+        }
+
+    }
+
+    private static final class RewriteDebugStats {
+
+        private final int preparedProbeCount;
+        private final int duplicatePrepareCount;
+        private final int probeCacheHits;
+        private final boolean carrierMode;
+        private final boolean rawIndexedBranch;
+        private final boolean partitionedIndexedBranch;
+        private final boolean rewriteAccepted;
+        private final double originalCost;
+        private final double rewrittenCost;
+        private final String[] orderedBranchConditions;
+
+        private RewriteDebugStats(int preparedProbeCount, int duplicatePrepareCount, int probeCacheHits,
+                boolean carrierMode, boolean rawIndexedBranch, boolean partitionedIndexedBranch,
+                boolean rewriteAccepted, double originalCost, double rewrittenCost,
+                ArrayList<String> orderedBranchConditions) {
+            this.preparedProbeCount = preparedProbeCount;
+            this.duplicatePrepareCount = duplicatePrepareCount;
+            this.probeCacheHits = probeCacheHits;
+            this.carrierMode = carrierMode;
+            this.rawIndexedBranch = rawIndexedBranch;
+            this.partitionedIndexedBranch = partitionedIndexedBranch;
+            this.rewriteAccepted = rewriteAccepted;
+            this.originalCost = originalCost;
+            this.rewrittenCost = rewrittenCost;
+            this.orderedBranchConditions = orderedBranchConditions == null
+                    ? null
+                    : orderedBranchConditions.toArray(new String[0]);
+        }
+
+    }
+
+    private final class RewriteDecisionContext {
+
+        private final HashMap<String, QueryProbe> probeCache = new HashMap<>();
+        private final HashSet<String> preparedSql = new HashSet<>();
+        private int preparedProbeCount;
+        private int duplicatePrepareCount;
+        private int probeCacheHits;
+        private RewriteMode rewriteMode;
+        private boolean rawIndexedBranch;
+        private boolean partitionedIndexedBranch;
+        private boolean rewriteAccepted;
+        private double originalCost = Double.NaN;
+        private double rewrittenCost = Double.NaN;
+        private ArrayList<String> orderedBranchConditions;
+
+        // Branch ordering, index checks, and final cost gating all probe the same SQL shapes.
+        // Reusing prepared queries here avoids paying multiple prepare() passes per rewrite attempt.
+        private QueryProbe probeQuery(String sql) {
+            QueryProbe probe = probeCache.get(sql);
+            if (probe != null) {
+                probeCacheHits++;
+                return probe;
+            }
+            if (!preparedSql.add(sql)) {
+                duplicatePrepareCount++;
+            }
+            Query query = prepareQuery(sql);
+            if (query == null) {
+                return null;
+            }
+            probe = new QueryProbe(query, query.getCost(), isIndexDrivenBranch(query));
+            probeCache.put(sql, probe);
+            preparedProbeCount++;
+            return probe;
+        }
+
+        private RewriteDebugStats snapshot() {
+            return new RewriteDebugStats(preparedProbeCount, duplicatePrepareCount, probeCacheHits,
+                    rewriteMode == RewriteMode.CARRIER, rawIndexedBranch, partitionedIndexedBranch,
+                    rewriteAccepted, originalCost, rewrittenCost, orderedBranchConditions);
+        }
+
+    }
+
     private Query tryRewriteOrToUnion() {
+        RewriteDecisionContext decisionContext = new RewriteDecisionContext();
         if (Boolean.TRUE.equals(OR_TO_UNION_REWRITE_DISABLED.get())
                 || !session.getDatabase().getSettings().optimizeOrToUnion
                 || condition == null
                 || sampleSizeExpr != null
                 || isForUpdate
-                || filters.size() != 1
-                || topFilters.size() != 1) {
+                || filters.isEmpty()
+                || topFilters.isEmpty()) {
+            OR_TO_UNION_LAST_DEBUG_STATS.set(decisionContext.snapshot());
             return null;
         }
-        TableFilter filter = topFilters.get(0);
-        if (filter.getJoin() != null || filter.getNestedJoin() != null || filter.getTable().isView()
-                || usesRowIdExpression()) {
-            return null;
+        try {
+            if (usesRowIdExpression() || hasViewOrRecursiveFilter() || filters.size() > OR_TO_UNION_MAX_JOIN_FILTERS) {
+                return null;
+            }
+            BooleanRewriteAnalysis rewriteAnalysis = analyzeBooleanRewriteCondition();
+            if (rewriteAnalysis == null) {
+                return null;
+            }
+            RewriteMode rewriteMode = chooseRewriteMode();
+            decisionContext.rewriteMode = rewriteMode;
+            if (!shouldAttemptExpensiveRewrite(rewriteAnalysis, rewriteMode)) {
+                return null;
+            }
+            String fromSql = buildQueryFromSQL();
+            if (fromSql == null) {
+                return null;
+            }
+            ArrayList<BranchPlan> branchPlans = orderBranchConditions(decisionContext, fromSql,
+                    rewriteAnalysis.expandedBranchConditions);
+            if (branchPlans == null) {
+                return null;
+            }
+            decisionContext.rawIndexedBranch = hasIndexedBranch(branchPlans);
+            if (!decisionContext.rawIndexedBranch) {
+                return null;
+            }
+            ArrayList<String> orderedBranchConditions = extractOrderedBranchConditions(branchPlans);
+            decisionContext.orderedBranchConditions = orderedBranchConditions;
+            ArrayList<String> partitionedBranchConditions = buildPartitionedBranchConditions(orderedBranchConditions);
+            if (partitionedBranchConditions == null) {
+                return null;
+            }
+            decisionContext.partitionedIndexedBranch = hasIndexedBranchAccess(decisionContext, fromSql,
+                    partitionedBranchConditions);
+            if (!decisionContext.partitionedIndexedBranch) {
+                return null;
+            }
+            QueryProbe originalQuery = decisionContext.probeQuery(
+                    buildExecutableSelectSQL(fromSql, rewriteAnalysis.originalConditionSql));
+            if (originalQuery == null) {
+                return null;
+            }
+            decisionContext.originalCost = originalQuery.cost;
+            Query query = rewriteMode == RewriteMode.CARRIER
+                    ? buildAggregateCarrierRewrite(decisionContext, fromSql, partitionedBranchConditions)
+                    : buildFlatCarrierRewrite(decisionContext, fromSql, partitionedBranchConditions);
+            if (query == null || !costImprovementPassesThreshold(decisionContext.originalCost,
+                    decisionContext.rewrittenCost, rewriteMode, rewriteAnalysis.expandedBranchConditions.size())) {
+                return null;
+            }
+            decisionContext.rewriteAccepted = true;
+            return query;
+        } finally {
+            OR_TO_UNION_LAST_DEBUG_STATS.set(decisionContext.snapshot());
         }
-        if (!(condition instanceof ConditionAndOr)
-                || ((ConditionAndOr) condition).getAndOrType() != ConditionAndOr.OR
-                || !condition.isEverything(ExpressionVisitor.READONLY_VISITOR)
+    }
+
+    private BooleanRewriteAnalysis analyzeBooleanRewriteCondition() {
+        if (!condition.isEverything(ExpressionVisitor.READONLY_VISITOR)
                 || !condition.isEverything(ExpressionVisitor.QUERY_COMPARABLE_VISITOR)) {
             return null;
         }
-        ArrayList<Expression> branches = New.arrayList();
-        flattenOrBranches(condition, branches);
-        if (branches.size() < 2) {
+        // Expand a limited AND/OR subtree into DNF so queries like
+        // (A OR B) AND (C OR D) can reuse the same UNION ALL carrier path without
+        // relying on database-specific row identity columns.
+        BranchExpansionState expansionState = new BranchExpansionState();
+        ArrayList<ArrayList<Expression>> expandedBranches = expandConditionBranches(condition, expansionState, false);
+        if (expandedBranches == null || expansionState.orGroupCount <= 0 || expandedBranches.size() < 2) {
             return null;
         }
-        ArrayList<String> partitionedBranchConditions = New.arrayList();
-        String previousOrSql = null;
-        for (Expression branch : branches) {
-            if (!branch.isEverything(ExpressionVisitor.READONLY_VISITOR)
-                    || !branch.isEverything(ExpressionVisitor.QUERY_COMPARABLE_VISITOR)) {
-                return null;
-            }
-            String branchSql = StringUtils.unEnclose(branch.getSQL());
-            String partitionedCondition = buildPartitionedBranchCondition(branchSql, previousOrSql);
-            partitionedBranchConditions.add(partitionedCondition);
-            Query branchQuery = prepareQuery(buildBranchSelectSQL(filter, partitionedCondition));
-            if (!isIndexDrivenBranch(branchQuery)) {
-                return null;
-            }
-            previousOrSql = previousOrSql == null ? branchSql : '(' + previousOrSql + ")\n    OR (" + branchSql + ')';
-        }
-        Query originalQuery = prepareQuery(buildExecutableSelectSQL(buildBaseFromSQL(filter),
-                StringUtils.unEnclose(condition.getSQL())));
-        if (originalQuery == null) {
+        ArrayList<String> expandedBranchConditions = buildExpandedBranchConditions(expandedBranches);
+        if (expandedBranchConditions == null || expandedBranchConditions.size() < 2) {
             return null;
         }
-        String unionAllSubquerySql = buildUnionAllSubquerySQL(filter, partitionedBranchConditions);
-        if (unionAllSubquerySql == null) {
-            return null;
-        }
-        Query query = prepareQuery(buildExecutableSelectSQL(buildDerivedTableFromSQL(filter, unionAllSubquerySql),
-                null));
-        return query != null && query.getCost() < originalQuery.getCost() ? query : null;
+        return new BooleanRewriteAnalysis(StringUtils.unEnclose(condition.getSQL()), expandedBranchConditions);
     }
 
     private Query prepareQuery(String sql) {
@@ -1140,6 +1341,32 @@ public class Select extends Query {
         return query;
     }
 
+    private Query buildFlatCarrierRewrite(RewriteDecisionContext decisionContext, String fromSql,
+            ArrayList<String> partitionedBranchConditions) {
+        String projectionSql = buildFlatCarrierProjectionSQL();
+        if (projectionSql == null) {
+            return null;
+        }
+        String unionAllSubquerySql = buildUnionAllSubquerySQL(fromSql, projectionSql, partitionedBranchConditions);
+        return unionAllSubquerySql == null ? null
+                : buildRewrittenQuery(decisionContext, buildFlatCarrierOuterSQL(unionAllSubquerySql));
+    }
+
+    private Query buildAggregateCarrierRewrite(RewriteDecisionContext decisionContext, String fromSql,
+            ArrayList<String> partitionedBranchConditions) {
+        AggregateRewritePlan plan = analyzeAggregateRewritePlan();
+        if (plan == null) {
+            return null;
+        }
+        String projectionSql = buildProjectionSQL(plan.projections);
+        if (projectionSql == null) {
+            return null;
+        }
+        String unionAllSubquerySql = buildUnionAllSubquerySQL(fromSql, projectionSql, partitionedBranchConditions);
+        return unionAllSubquerySql == null ? null
+                : buildRewrittenQuery(decisionContext, buildAggregateCarrierOuterSQL(unionAllSubquerySql, plan));
+    }
+
     private String buildExecutableSelectSQL(String fromSql, String whereSql) {
         StatementBuilder builder = new StatementBuilder();
         builder.append("SELECT");
@@ -1163,6 +1390,67 @@ public class Select extends Query {
             builder.append("\nFOR UPDATE");
         }
         return builder.toString();
+    }
+
+    private String buildFlatCarrierOuterSQL(String unionAllSubquerySql) {
+        StatementBuilder builder = new StatementBuilder();
+        builder.append("SELECT");
+        if (distinct) {
+            builder.append(" DISTINCT");
+        }
+        String outerAlias = Parser.quoteIdentifier(OR_TO_UNION_OUTER_ALIAS);
+        for (int i = 0; i < visibleColumnCount; i++) {
+            builder.appendExceptFirst(",");
+            builder.append('\n');
+            builder.append("    ").append(outerAlias).append('.').append(quoteCarrierAlias(i))
+                    .append(" AS ").append(Parser.quoteIdentifier(expressions.get(i).getAlias()));
+        }
+        builder.append("\nFROM ").append(buildDerivedTableFromSQL(unionAllSubquerySql));
+        appendCarrierOrderSQL(builder, false, null);
+        appendLimitOffsetSQL(builder);
+        return builder.toString();
+    }
+
+    private String buildAggregateCarrierOuterSQL(String unionAllSubquerySql, AggregateRewritePlan plan) {
+        StatementBuilder builder = new StatementBuilder();
+        builder.append("SELECT");
+        if (distinct) {
+            builder.append(" DISTINCT");
+        }
+        for (int i = 0; i < visibleColumnCount; i++) {
+            builder.appendExceptFirst(",");
+            builder.append('\n');
+            builder.append("    ")
+                    .append(rewriteAggregateCarrierSQL(
+                            StringUtils.unEnclose(expressions.get(i).getNonAliasExpression().getSQL()), plan))
+                    .append(" AS ").append(Parser.quoteIdentifier(expressions.get(i).getAlias()));
+        }
+        builder.append("\nFROM ").append(buildDerivedTableFromSQL(unionAllSubquerySql));
+        appendAggregateGroupBySQL(builder, plan);
+        appendAggregateHavingSQL(builder, plan);
+        appendCarrierOrderSQL(builder, true, plan);
+        appendLimitOffsetSQL(builder);
+        return builder.toString();
+    }
+
+    private void appendAggregateGroupBySQL(StatementBuilder builder, AggregateRewritePlan plan) {
+        if (plan.groupByAliases.isEmpty()) {
+            return;
+        }
+        builder.append("\nGROUP BY ");
+        builder.resetCount();
+        for (String alias : plan.groupByAliases) {
+            builder.appendExceptFirst(", ");
+            builder.append(Parser.quoteIdentifier(alias));
+        }
+    }
+
+    private void appendAggregateHavingSQL(StatementBuilder builder, AggregateRewritePlan plan) {
+        if (havingIndex < 0) {
+            return;
+        }
+        builder.append("\nHAVING ").append(rewriteAggregateCarrierSQL(
+                StringUtils.unEnclose(expressions.get(havingIndex).getSQL()), plan));
     }
 
     private void appendGroupBySQL(StatementBuilder builder) {
@@ -1219,6 +1507,208 @@ public class Select extends Query {
         }
     }
 
+    private void appendCarrierOrderSQL(StatementBuilder builder, boolean aggregate,
+            AggregateRewritePlan aggregatePlan) {
+        if (sort == null) {
+            if (orderList != null && !orderList.isEmpty()) {
+                builder.append("\nORDER BY ");
+                builder.resetCount();
+                for (SelectOrderBy order : orderList) {
+                    builder.appendExceptFirst(", ");
+                    builder.append(StringUtils.unEnclose(order.getSQL()));
+                }
+            }
+            return;
+        }
+        builder.append("\nORDER BY ");
+        int[] indexes = sort.getQueryColumnIndexes();
+        int[] sortTypes = sort.getSortTypes();
+        String outerAlias = Parser.quoteIdentifier(OR_TO_UNION_OUTER_ALIAS);
+        for (int i = 0; i < indexes.length; i++) {
+            if (i > 0) {
+                builder.append(", ");
+            }
+            int idx = indexes[i];
+            if (idx < visibleColumnCount) {
+                builder.append(idx + 1);
+            } else if (aggregate) {
+                builder.append(rewriteAggregateCarrierSQL(
+                        StringUtils.unEnclose(expressions.get(idx).getNonAliasExpression().getSQL()), aggregatePlan));
+            } else {
+                builder.append(outerAlias).append('.').append(quoteCarrierAlias(idx));
+            }
+            appendSortType(builder, sortTypes[i]);
+        }
+    }
+
+    private void appendSortType(StatementBuilder builder, int sortType) {
+        if ((sortType & SortOrder.DESCENDING) != 0) {
+            builder.append(" DESC");
+        }
+        if ((sortType & SortOrder.NULLS_FIRST) != 0) {
+            builder.append(" NULLS FIRST");
+        } else if ((sortType & SortOrder.NULLS_LAST) != 0) {
+            builder.append(" NULLS LAST");
+        }
+    }
+
+    private ArrayList<ArrayList<Expression>> expandConditionBranches(Expression expression,
+            BranchExpansionState expansionState, boolean inOrGroup) {
+        if (expression instanceof ConditionAndOr) {
+            ConditionAndOr andOr = (ConditionAndOr) expression;
+            if (andOr.getAndOrType() == ConditionAndOr.OR) {
+                if (!inOrGroup && ++expansionState.orGroupCount > OR_TO_UNION_MAX_OR_GROUPS) {
+                    return null;
+                }
+                ArrayList<ArrayList<Expression>> left = expandConditionBranches(andOr.getExpression(true),
+                        expansionState, true);
+                if (left == null) {
+                    return null;
+                }
+                ArrayList<ArrayList<Expression>> right = expandConditionBranches(andOr.getExpression(false),
+                        expansionState, true);
+                return right == null ? null : mergeOrBranchSets(left, right);
+            } else if (andOr.getAndOrType() == ConditionAndOr.AND) {
+                ArrayList<ArrayList<Expression>> left = expandConditionBranches(andOr.getExpression(true),
+                        expansionState, false);
+                if (left == null) {
+                    return null;
+                }
+                ArrayList<ArrayList<Expression>> right = expandConditionBranches(andOr.getExpression(false),
+                        expansionState, false);
+                return right == null ? null : combineAndBranchSets(left, right);
+            }
+        }
+        ArrayList<ArrayList<Expression>> branches = New.arrayList();
+        ArrayList<Expression> branch = New.arrayList();
+        branch.add(expression);
+        branches.add(branch);
+        return branches;
+    }
+
+    private ArrayList<ArrayList<Expression>> mergeOrBranchSets(ArrayList<ArrayList<Expression>> left,
+            ArrayList<ArrayList<Expression>> right) {
+        LinkedHashMap<String, ArrayList<Expression>> merged = new LinkedHashMap<>();
+        addBranches(merged, left);
+        addBranches(merged, right);
+        return merged.size() > OR_TO_UNION_MAX_EXPANDED_BRANCHES ? null : new ArrayList<>(merged.values());
+    }
+
+    private ArrayList<ArrayList<Expression>> combineAndBranchSets(ArrayList<ArrayList<Expression>> left,
+            ArrayList<ArrayList<Expression>> right) {
+        if ((long) left.size() * (long) right.size() > OR_TO_UNION_MAX_EXPANDED_BRANCHES) {
+            return null;
+        }
+        LinkedHashMap<String, ArrayList<Expression>> combined = new LinkedHashMap<>();
+        for (ArrayList<Expression> leftBranch : left) {
+            for (ArrayList<Expression> rightBranch : right) {
+                ArrayList<Expression> branch = new ArrayList<>(leftBranch.size() + rightBranch.size());
+                branch.addAll(leftBranch);
+                branch.addAll(rightBranch);
+                combined.put(buildBranchKey(branch), branch);
+                if (combined.size() > OR_TO_UNION_MAX_EXPANDED_BRANCHES) {
+                    return null;
+                }
+            }
+        }
+        return new ArrayList<>(combined.values());
+    }
+
+    private void addBranches(LinkedHashMap<String, ArrayList<Expression>> branchMap,
+            ArrayList<ArrayList<Expression>> branches) {
+        for (ArrayList<Expression> branch : branches) {
+            branchMap.put(buildBranchKey(branch), branch);
+        }
+    }
+
+    private ArrayList<String> buildExpandedBranchConditions(ArrayList<ArrayList<Expression>> branches) {
+        ArrayList<String> branchConditions = New.arrayList();
+        HashSet<String> seen = new HashSet<>();
+        for (ArrayList<Expression> branch : branches) {
+            String branchConditionSql = buildBranchConditionSql(branch);
+            if (branchConditionSql == null || !seen.add(branchConditionSql)) {
+                continue;
+            }
+            branchConditions.add(branchConditionSql);
+        }
+        return branchConditions.size() > OR_TO_UNION_MAX_EXPANDED_BRANCHES ? null : branchConditions;
+    }
+
+    private String buildBranchConditionSql(ArrayList<Expression> conjuncts) {
+        if (conjuncts.isEmpty()) {
+            return null;
+        }
+        StatementBuilder builder = new StatementBuilder();
+        HashSet<String> seen = new HashSet<>();
+        for (Expression conjunct : conjuncts) {
+            String conjunctSql = StringUtils.unEnclose(conjunct.getSQL());
+            if (!seen.add(conjunctSql)) {
+                continue;
+            }
+            builder.appendExceptFirst("\n    AND ");
+            builder.append('(').append(conjunctSql).append(')');
+        }
+        return builder.length() == 0 ? null : builder.toString();
+    }
+
+    private String buildBranchKey(ArrayList<Expression> branch) {
+        ArrayList<String> conjunctSqls = New.arrayList();
+        HashSet<String> seen = new HashSet<>();
+        for (Expression conjunct : branch) {
+            String conjunctSql = StringUtils.unEnclose(conjunct.getSQL());
+            if (seen.add(conjunctSql)) {
+                conjunctSqls.add(conjunctSql);
+            }
+        }
+        Collections.sort(conjunctSqls);
+        StatementBuilder builder = new StatementBuilder();
+        for (String conjunctSql : conjunctSqls) {
+            builder.appendExceptFirst("\n&&\n");
+            builder.append(conjunctSql);
+        }
+        return builder.toString();
+    }
+
+    private ArrayList<BranchPlan> orderBranchConditions(RewriteDecisionContext decisionContext, String fromSql,
+            ArrayList<String> branchConditions) {
+        ArrayList<BranchPlan> branchPlans = New.arrayList();
+        for (String branchCondition : branchConditions) {
+            QueryProbe branchQuery = decisionContext.probeQuery(buildBranchProbeSQL(fromSql, branchCondition));
+            if (branchQuery == null) {
+                return null;
+            }
+            branchPlans.add(new BranchPlan(branchCondition, branchQuery.cost, branchQuery.indexed));
+        }
+        Collections.sort(branchPlans, new Comparator<BranchPlan>() {
+            @Override
+            public int compare(BranchPlan left, BranchPlan right) {
+                if (left.indexed != right.indexed) {
+                    return left.indexed ? -1 : 1;
+                }
+                int costComparison = left.cost < right.cost ? -1 : left.cost > right.cost ? 1 : 0;
+                if (costComparison != 0) {
+                    return costComparison;
+                }
+                int lengthComparison = left.branchConditionSql.length() - right.branchConditionSql.length();
+                return lengthComparison != 0 ? lengthComparison
+                        : left.branchConditionSql.compareTo(right.branchConditionSql);
+            }
+        });
+        return branchPlans;
+    }
+
+    private ArrayList<String> buildPartitionedBranchConditions(ArrayList<String> branchConditions) {
+        ArrayList<String> partitionedBranchConditions = New.arrayList();
+        String previousOrSql = null;
+        for (String branchCondition : branchConditions) {
+            String partitionedBranchCondition = buildPartitionedBranchCondition(branchCondition, previousOrSql);
+            partitionedBranchConditions.add(partitionedBranchCondition);
+            previousOrSql = previousOrSql == null ? branchCondition
+                    : '(' + previousOrSql + ")\n    OR (" + branchCondition + ')';
+        }
+        return partitionedBranchConditions;
+    }
+
     private String buildPartitionedBranchCondition(String branchSql, String previousOrSql) {
         if (previousOrSql == null) {
             return branchSql;
@@ -1226,39 +1716,222 @@ public class Select extends Query {
         return '(' + branchSql + ")\n    AND NOT COALESCE((" + previousOrSql + "), FALSE)";
     }
 
-    private String buildBranchSelectSQL(TableFilter filter, String whereSql) {
+    private boolean hasIndexedBranchAccess(RewriteDecisionContext decisionContext, String fromSql,
+            ArrayList<String> partitionedBranchConditions) {
+        boolean indexed = false;
+        for (String partitionedBranchCondition : partitionedBranchConditions) {
+            QueryProbe branchQuery = decisionContext.probeQuery(buildBranchProbeSQL(fromSql, partitionedBranchCondition));
+            if (branchQuery == null) {
+                return false;
+            }
+            indexed |= branchQuery.indexed;
+        }
+        return indexed;
+    }
+
+    private Query buildRewrittenQuery(RewriteDecisionContext decisionContext, String sql) {
+        QueryProbe queryProbe = decisionContext.probeQuery(sql);
+        if (queryProbe == null) {
+            return null;
+        }
+        decisionContext.rewrittenCost = queryProbe.cost;
+        return queryProbe.query;
+    }
+
+    private RewriteMode chooseRewriteMode() {
+        return isGroupQuery ? RewriteMode.CARRIER : RewriteMode.FLAT;
+    }
+
+    private boolean shouldAttemptExpensiveRewrite(BooleanRewriteAnalysis rewriteAnalysis, RewriteMode rewriteMode) {
+        int branchCount = rewriteAnalysis.expandedBranchConditions.size();
+        boolean limited = limitExpr != null;
+        boolean complexOrdering = distinct || hasOrder();
+        boolean complexGrouping = isGroupQuery || group != null || groupIndex != null || having != null
+                || havingIndex >= 0;
+        boolean complexJoin = filters.size() > 1;
+        // Large branch sets without LIMIT are where carrier rewrites are most likely to over-materialize.
+        if (!limited && branchCount >= OR_TO_UNION_MAX_COMPLEX_BRANCHES_WITHOUT_LIMIT
+                && (complexOrdering || complexGrouping || complexJoin)) {
+            return false;
+        }
+        return rewriteMode != RewriteMode.CARRIER || limited
+                || branchCount <= OR_TO_UNION_MAX_CARRIER_BRANCHES_WITHOUT_LIMIT
+                || !(complexOrdering || complexGrouping || complexJoin);
+    }
+
+    private boolean hasIndexedBranch(ArrayList<BranchPlan> branchPlans) {
+        for (BranchPlan branchPlan : branchPlans) {
+            if (branchPlan.indexed) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private ArrayList<String> extractOrderedBranchConditions(ArrayList<BranchPlan> branchPlans) {
+        ArrayList<String> orderedConditions = New.arrayList();
+        for (BranchPlan branchPlan : branchPlans) {
+            orderedConditions.add(branchPlan.branchConditionSql);
+        }
+        return orderedConditions;
+    }
+
+    private boolean costImprovementPassesThreshold(double originalCost, double rewrittenCost, RewriteMode rewriteMode,
+            int branchCount) {
+        if (!(rewrittenCost < originalCost)) {
+            return false;
+        }
+        double minImprovement = rewriteMode == RewriteMode.CARRIER
+                ? OR_TO_UNION_MIN_CARRIER_COST_IMPROVEMENT
+                : OR_TO_UNION_MIN_FLAT_COST_IMPROVEMENT;
+        double minImprovementRatio = rewriteMode == RewriteMode.CARRIER
+                ? OR_TO_UNION_MIN_CARRIER_COST_IMPROVEMENT_RATIO
+                : OR_TO_UNION_MIN_FLAT_COST_IMPROVEMENT_RATIO;
+        if (isPotentiallyLargeRewrite(branchCount)) {
+            minImprovement *= 2d;
+            minImprovementRatio *= 2d;
+        }
+        return originalCost - rewrittenCost >= Math.max(minImprovement, originalCost * minImprovementRatio);
+    }
+
+    private boolean isPotentiallyLargeRewrite(int branchCount) {
+        return limitExpr == null && branchCount > 2
+                && (distinct || hasOrder() || filters.size() > 1 || isGroupQuery || group != null
+                        || groupIndex != null || having != null || havingIndex >= 0);
+    }
+
+    private String buildBranchProbeSQL(String fromSql, String whereSql) {
+        return "SELECT\n    1\nFROM " + fromSql + "\nWHERE " + whereSql;
+    }
+
+    private String buildBranchSelectSQL(String fromSql, String projectionSql, String whereSql) {
         StringBuilder builder = new StringBuilder("SELECT ");
-        builder.append(buildBaseProjectionSQL(filter));
-        builder.append("\nFROM ").append(buildBaseFromSQL(filter));
+        builder.append(projectionSql);
+        builder.append("\nFROM ").append(fromSql);
         builder.append("\nWHERE ").append(whereSql);
         return builder.toString();
     }
 
-    private String buildUnionAllSubquerySQL(TableFilter filter, ArrayList<String> partitionedBranchConditions) {
+    private String buildUnionAllSubquerySQL(String fromSql, String projectionSql,
+            ArrayList<String> partitionedBranchConditions) {
         StringBuilder builder = new StringBuilder();
         for (String partitionedBranchCondition : partitionedBranchConditions) {
             if (builder.length() > 0) {
                 builder.append("\nUNION ALL\n");
             }
-            builder.append('(').append(buildBranchSelectSQL(filter, partitionedBranchCondition)).append(')');
+            builder.append('(').append(buildBranchSelectSQL(fromSql, projectionSql, partitionedBranchCondition))
+                    .append(')');
         }
         return builder.toString();
     }
 
-    private String buildBaseProjectionSQL(TableFilter filter) {
+    private String buildFlatCarrierProjectionSQL() {
         StatementBuilder builder = new StatementBuilder();
-        String alias = Parser.quoteIdentifier(filter.getTableAlias());
-        for (Column column : filter.getTable().getColumns()) {
+        for (int i = 0, size = expressions.size(); i < size; i++) {
             builder.appendExceptFirst(", ");
-            String columnName = Parser.quoteIdentifier(column.getName());
-            builder.append(alias).append('.').append(columnName)
-                    .append(" AS ").append(columnName);
+            builder.append(StringUtils.unEnclose(expressions.get(i).getNonAliasExpression().getSQL()))
+                    .append(" AS ").append(quoteCarrierAlias(i));
         }
         return builder.toString();
     }
 
-    private String buildBaseFromSQL(TableFilter filter) {
-        StringBuilder builder = new StringBuilder(filter.getTable().getSQL());
+    private String buildProjectionSQL(ArrayList<CarrierProjection> projections) {
+        StatementBuilder builder = new StatementBuilder();
+        for (CarrierProjection projection : projections) {
+            builder.appendExceptFirst(", ");
+            builder.append(projection.expressionSql).append(" AS ").append(Parser.quoteIdentifier(projection.alias));
+        }
+        return builder.toString();
+    }
+
+    private String buildQueryFromSQL() {
+        ArrayList<TableFilter> orderedTopFilters = new ArrayList<>(topFilters);
+        Collections.sort(orderedTopFilters, new Comparator<TableFilter>() {
+            @Override
+            public int compare(TableFilter left, TableFilter right) {
+                return left.getOrderInFrom() > right.getOrderInFrom() ? 1
+                        : left.getOrderInFrom() < right.getOrderInFrom() ? -1 : 0;
+            }
+        });
+        // Optimizer reordering can leave topFilters containing both a join root and filters already
+        // reachable from that join tree; only real roots should be rendered into the executable FROM SQL.
+        HashSet<TableFilter> joinedFilters = new HashSet<>();
+        for (TableFilter filter : orderedTopFilters) {
+            collectJoinedFilters(filter.getJoin(), joinedFilters);
+            collectJoinedFilters(filter.getNestedJoin(), joinedFilters);
+        }
+        StatementBuilder builder = new StatementBuilder();
+        for (TableFilter filter : orderedTopFilters) {
+            if (joinedFilters.contains(filter)) {
+                continue;
+            }
+            builder.appendExceptFirst(", ");
+            builder.append(buildTableFilterSQL(filter, false));
+        }
+        return builder.length() == 0 ? null : builder.toString();
+    }
+
+    private void collectJoinedFilters(TableFilter filter, HashSet<TableFilter> joinedFilters) {
+        while (filter != null) {
+            joinedFilters.add(filter);
+            collectJoinedFilters(filter.getNestedJoin(), joinedFilters);
+            filter = filter.getJoin();
+        }
+    }
+
+    private boolean isIndexDrivenBranch(Query query) {
+        if (!(query instanceof Select)) {
+            return false;
+        }
+        for (TableFilter filter : ((Select) query).filters) {
+            if (filter.getIndex() != null && !filter.getIndex().getIndexType().isScan()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String buildTableFilterSQL(TableFilter filter, boolean isJoin) {
+        StringBuilder builder = new StringBuilder();
+        appendTableFilterSQL(builder, filter, isJoin);
+        return builder.toString();
+    }
+
+    private void appendTableFilterSQL(StringBuilder builder, TableFilter filter, boolean isJoin) {
+        if (isJoin) {
+            builder.append(filter.isJoinOuter() ? "LEFT OUTER JOIN " : "INNER JOIN ");
+        }
+        TableFilter nestedJoin = filter.getNestedJoin();
+        if (nestedJoin != null) {
+            builder.append("(\n");
+            TableFilter nested = nestedJoin;
+            boolean first = true;
+            do {
+                if (!first) {
+                    builder.append('\n');
+                }
+                appendTableFilterSQL(builder, nested, !first);
+                first = false;
+                nested = nested.getJoin();
+            } while (nested != null);
+            builder.append("\n)");
+        } else {
+            appendTableReferenceSQL(builder, filter);
+        }
+        if (isJoin) {
+            builder.append(" ON ");
+            Expression joinCondition = filter.getJoinCondition();
+            builder.append(joinCondition == null ? "1=1" : StringUtils.unEnclose(joinCondition.getSQL()));
+        }
+        TableFilter join = filter.getJoin();
+        if (join != null) {
+            builder.append('\n');
+            appendTableFilterSQL(builder, join, true);
+        }
+    }
+
+    private void appendTableReferenceSQL(StringBuilder builder, TableFilter filter) {
+        builder.append(filter.getTable().getSQL());
         String alias = filter.getTableAlias();
         if (!alias.equals(filter.getTable().getName())) {
             builder.append(' ').append(Parser.quoteIdentifier(alias));
@@ -1277,20 +1950,123 @@ public class Select extends Query {
             }
             builder.append(')');
         }
-        return builder.toString();
     }
 
-    private String buildDerivedTableFromSQL(TableFilter filter, String unionAllSubquerySql) {
+    private String buildDerivedTableFromSQL(String unionAllSubquerySql) {
         return "(\n" + StringUtils.indent(unionAllSubquerySql, 4, false) + "\n) "
-                + Parser.quoteIdentifier(filter.getTableAlias());
+                + Parser.quoteIdentifier(OR_TO_UNION_OUTER_ALIAS);
     }
 
-    private boolean isIndexDrivenBranch(Query query) {
-        if (!(query instanceof Select)) {
+    private AggregateRewritePlan analyzeAggregateRewritePlan() {
+        AggregateRewritePlan plan = new AggregateRewritePlan();
+        if (groupIndex != null) {
+            for (int gi : groupIndex) {
+                String alias = registerAggregateProjection(plan,
+                        StringUtils.unEnclose(expressions.get(gi).getNonAliasExpression().getSQL()));
+                if (!plan.groupByAliases.contains(alias)) {
+                    plan.groupByAliases.add(alias);
+                }
+                plan.groupReplacements.put(StringUtils.unEnclose(expressions.get(gi).getNonAliasExpression().getSQL()),
+                        Parser.quoteIdentifier(alias));
+            }
+        }
+        for (int i = 0, size = expressions.size(); i < size; i++) {
+            if (i == havingIndex) {
+                continue;
+            }
+            Expression expression = expressions.get(i).getNonAliasExpression();
+            if (isGroupExpressionIndex(i) || expression.isConstant()) {
+                continue;
+            }
+            if (!(expression instanceof Aggregate)) {
+                return null;
+            }
+            if (!registerAggregateReplacement(plan, (Aggregate) expression)) {
+                return null;
+            }
+        }
+        if (!plan.hasAggregates) {
+            return null;
+        }
+        if (plan.projections.isEmpty()) {
+            plan.projections.add(new CarrierProjection("1", OR_TO_UNION_COL_PREFIX + "_ROW"));
+        }
+        return plan;
+    }
+
+    private boolean registerAggregateReplacement(AggregateRewritePlan plan, Aggregate aggregate) {
+        String aggregateSql = StringUtils.unEnclose(aggregate.getSQL());
+        switch (aggregate.getAggregateType()) {
+        case COUNT_ALL:
+            plan.aggregateReplacements.put(aggregateSql, "COUNT(*)");
+            plan.hasAggregates = true;
+            return true;
+        case COUNT: {
+            String alias = registerAggregateProjection(plan,
+                    StringUtils.unEnclose(aggregate.getOnExpression().getSQL()));
+            StringBuilder replacement = new StringBuilder("COUNT(");
+            if (aggregate.isDistinctAggregate()) {
+                replacement.append("DISTINCT ");
+            }
+            replacement.append(Parser.quoteIdentifier(alias)).append(')');
+            plan.aggregateReplacements.put(aggregateSql, replacement.toString());
+            plan.hasAggregates = true;
+            return true;
+        }
+        default:
             return false;
         }
-        TableFilter filter = ((Select) query).getTopTableFilter();
-        return filter != null && filter.getIndex() != null && !filter.getIndex().getIndexType().isScan();
+    }
+
+    private String registerAggregateProjection(AggregateRewritePlan plan, String expressionSql) {
+        String alias = plan.projectionAliasesBySql.get(expressionSql);
+        if (alias != null) {
+            return alias;
+        }
+        alias = OR_TO_UNION_COL_PREFIX + plan.projections.size();
+        plan.projections.add(new CarrierProjection(expressionSql, alias));
+        plan.projectionAliasesBySql.put(expressionSql, alias);
+        return alias;
+    }
+
+    private boolean isGroupExpressionIndex(int index) {
+        return groupByExpression != null && index >= 0 && index < groupByExpression.length && groupByExpression[index];
+    }
+
+    private String rewriteAggregateCarrierSQL(String sql, AggregateRewritePlan plan) {
+        String rewritten = replaceLongestFirst(sql, plan.aggregateReplacements);
+        return replaceLongestFirst(rewritten, plan.groupReplacements);
+    }
+
+    private String replaceLongestFirst(String sql, HashMap<String, String> replacements) {
+        if (replacements.isEmpty()) {
+            return sql;
+        }
+        ArrayList<String> keys = new ArrayList<>(replacements.keySet());
+        Collections.sort(keys, new Comparator<String>() {
+            @Override
+            public int compare(String left, String right) {
+                return right.length() - left.length();
+            }
+        });
+        String rewritten = sql;
+        for (String key : keys) {
+            rewritten = StringUtils.replaceAll(rewritten, key, replacements.get(key));
+        }
+        return rewritten;
+    }
+
+    private String quoteCarrierAlias(int index) {
+        return Parser.quoteIdentifier(OR_TO_UNION_COL_PREFIX + index);
+    }
+
+    private boolean hasViewOrRecursiveFilter() {
+        for (TableFilter filter : filters) {
+            if (filter.getTable().isView()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean usesRowIdExpression() {
@@ -1316,18 +2092,6 @@ public class Select extends Query {
             }
         }
         return false;
-    }
-
-    private void flattenOrBranches(Expression expression, ArrayList<Expression> branches) {
-        if (expression instanceof ConditionAndOr) {
-            ConditionAndOr andOr = (ConditionAndOr) expression;
-            if (andOr.getAndOrType() == ConditionAndOr.OR) {
-                flattenOrBranches(andOr.getExpression(true), branches);
-                flattenOrBranches(andOr.getExpression(false), branches);
-                return;
-            }
-        }
-        branches.add(expression);
     }
 
     private void synchronizeRewrittenParameters() {
@@ -1723,6 +2487,32 @@ public class Select extends Query {
 
     static boolean isOrToUnionExecution() {
         return Boolean.TRUE.equals(OR_TO_UNION_EXECUTION.get());
+    }
+
+    public static void resetOrToUnionDebugStatsForTest() {
+        OR_TO_UNION_LAST_DEBUG_STATS.remove();
+    }
+
+    public static int getLastOrToUnionPreparedProbeCountForTest() {
+        RewriteDebugStats debugStats = OR_TO_UNION_LAST_DEBUG_STATS.get();
+        return debugStats == null ? 0 : debugStats.preparedProbeCount;
+    }
+
+    public static int getLastOrToUnionDuplicatePrepareCountForTest() {
+        RewriteDebugStats debugStats = OR_TO_UNION_LAST_DEBUG_STATS.get();
+        return debugStats == null ? 0 : debugStats.duplicatePrepareCount;
+    }
+
+    public static int getLastOrToUnionProbeCacheHitsForTest() {
+        RewriteDebugStats debugStats = OR_TO_UNION_LAST_DEBUG_STATS.get();
+        return debugStats == null ? 0 : debugStats.probeCacheHits;
+    }
+
+    public static String[] getLastOrToUnionOrderedBranchesForTest() {
+        RewriteDebugStats debugStats = OR_TO_UNION_LAST_DEBUG_STATS.get();
+        return debugStats == null || debugStats.orderedBranchConditions == null
+                ? null
+                : Arrays.copyOf(debugStats.orderedBranchConditions, debugStats.orderedBranchConditions.length);
     }
 
     /**

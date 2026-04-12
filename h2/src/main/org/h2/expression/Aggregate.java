@@ -219,6 +219,18 @@ public class Aggregate extends Expression {
         return AGGREGATES.get(name);
     }
 
+    public AggregateType getAggregateType() {
+        return type;
+    }
+
+    public boolean isDistinctAggregate() {
+        return distinct;
+    }
+
+    public Expression getOnExpression() {
+        return on;
+    }
+
     /**
      * Set the order for GROUP_CONCAT() aggregate.
      *
